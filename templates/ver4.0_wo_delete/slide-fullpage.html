@@ -1,0 +1,478 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>{{ slide_filename }}</title>
+  <style type="text/css">
+    html, body {
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+    }
+    #view {
+        position: absolute;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background-color: black;
+    }
+    #controls {
+        position: absolute;
+        top: 10px;
+        left: 10px;
+        z-index: 9999;
+        background: white;
+        border: 1px solid #ccc;
+        padding: 5px 10px;
+        font-size: 14px;
+        display: flex;
+        gap: 10px;
+        align-items: center;
+    }
+    #controls button {
+        padding: 5px 10px;
+        font-size: 14px;
+        cursor: pointer;
+        border: 1px solid #ccc;
+        background: #f0f0f0;
+    }
+    #controls button.active {
+        background: #e0e0e0;
+        border-color: #999;
+    }
+    #measureCanvas {
+        position: absolute;
+        top: 0;
+        left: 0;
+        z-index: 999;
+    }
+    #annotationInputs {
+        display: none;
+        gap: 5px;
+        align-items: center;
+    }
+    #annotationText, #annotationColor {
+        padding: 4px;
+        border: 1px solid #ccc;
+        font-size: 14px;
+    }
+  </style>
+</head>
+
+<body>
+
+  <div id="controls">
+    <button id="rulerBtn">Measure</button>
+    <button id="annotateBtn">Annotate</button>
+    <div id="annotationInputs">
+      <input type="text" id="annotationText" value="A" placeholder="Label Text" style="width: 80px;">
+      <input type="color" id="annotationColor" value="#ff0000">
+    </div>
+  </div>
+
+  <canvas id="measureCanvas"></canvas>
+  <div id="view"></div>
+
+  <script src="{{ url_for('static', filename='jquery.js') }}"></script>
+  <script src="{{ url_for('static', filename='openseadragon.js') }}"></script>
+  <script src="{{ url_for('static', filename='openseadragon-scalebar.js') }}"></script>
+
+  <script>
+    let viewer; // Global viewer
+    let isMeasuring = false;
+    let isAnnotating = false;
+
+    // For Ruler Measurement:
+    let rulerStartCanvasPt = null;
+
+    // For Annotation Bounding Box Drawing:
+    let annotationDrawStartCanvasPt = null;
+
+    // For Annotation Selection & Manipulation:
+    let selectedAnnotation = null; // Stores the currently selected annotation object
+    let dragMode = null; // 'move', 'resize-nw', 'resize-n', etc.
+    let dragStartMouseCanvasPt = null; // Mouse position when drag started
+    let dragStartAnnotationRect = null; // Initial imageRect of selected annotation when drag started
+
+    let mppX = 0.25; // default fallback (microns per pixel)
+
+    let currentAnnotationText = "A";
+    let currentAnnotationColor = "#ff0000";
+
+    const allRulers = [];
+    const allAnnotations = [];
+
+    const canvas = document.getElementById("measureCanvas");
+    const ctx = canvas.getContext("2d");
+
+    const rulerBtn = document.getElementById("rulerBtn");
+    const annotateBtn = document.getElementById("annotateBtn");
+    const annotationInputsDiv = document.getElementById("annotationInputs");
+    const annotationTextInput = document.getElementById("annotationText");
+    const annotationColorInput = document.getElementById("annotationColor");
+
+    // Constants for resize handles
+    const HANDLE_SIZE = 8; // Size of the square resize handles in canvas pixels
+    const HANDLE_COLOR = "white";
+    const HANDLE_BORDER_COLOR = "black";
+
+    // --- Initial Setup ---
+    canvas.style.display = "none";
+    canvas.style.pointerEvents = "none";
+
+    annotationTextInput.addEventListener("input", (e) => {
+        currentAnnotationText = e.target.value;
+    });
+    annotationColorInput.addEventListener("input", (e) => {
+        currentAnnotationColor = e.target.value;
+    });
+
+    // --- Canvas Sizing & Drawing ---
+    function resizeCanvas() {
+        canvas.width = viewer.container.clientWidth;
+        canvas.height = viewer.container.clientHeight;
+        drawAllItems();
+    }
+
+    /**
+     * Draws all rulers and annotations on the canvas.
+     * @param {OpenSeadragon.Point} [currentMouseCanvasPt] - Optional: Current mouse position for live annotation preview.
+     */
+    function drawAllItems(currentMouseCanvasPt = null) {
+        if (!ctx) return;
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        // Redraw all stored rulers
+        allRulers.forEach(ruler => {
+            const startViewport = viewer.viewport.imageToViewportCoordinates(ruler.startImagePt);
+            const endViewport = viewer.viewport.imageToViewportCoordinates(ruler.endImagePt);
+
+            const startCanvasPt = viewer.viewport.viewportToWindowCoordinates(startViewport);
+            const endCanvasPt = viewer.viewport.viewportToWindowCoordinates(endViewport);
+
+            ctx.beginPath();
+            ctx.moveTo(startCanvasPt.x, startCanvasPt.y);
+            ctx.lineTo(endCanvasPt.x, endCanvasPt.y);
+            ctx.strokeStyle = ruler.color;
+            ctx.lineWidth = ruler.width;
+            ctx.stroke();
+
+            ctx.fillStyle = ruler.color;
+            ctx.font = ruler.font;
+            ctx.fillText(ruler.text, endCanvasPt.x + 10, endCanvasPt.y - 10);
+        });
+
+        // Redraw all stored annotations
+        allAnnotations.forEach(annotation => {
+            // Convert image rectangle to current viewport rectangle
+            const annoViewportRect = viewer.viewport.imageToViewportRectangle(annotation.imageRect);
+            
+            // Convert the top-left and bottom-right points of the viewport rectangle to window coordinates
+            const topLeftCanvasPt = viewer.viewport.viewportToWindowCoordinates(annoViewportRect.getTopLeft());
+            const bottomRightCanvasPt = viewer.viewport.viewportToWindowCoordinates(annoViewportRect.getBottomRight());
+
+            // Reconstruct the canvas rectangle from the converted points
+            const annoCanvasRect = new OpenSeadragon.Rect(
+                topLeftCanvasPt.x,
+                topLeftCanvasPt.y,
+                bottomRightCanvasPt.x - topLeftCanvasPt.x,
+                bottomRightCanvasPt.y - topLeftCanvasPt.y
+            );
+
+            // Draw bounding box
+            ctx.strokeStyle = annotation.color;
+            ctx.lineWidth = (selectedAnnotation === annotation) ? 4 : 2; // Thicker border if selected
+            ctx.strokeRect(annoCanvasRect.x, annoCanvasRect.y, annoCanvasRect.width, annoCanvasRect.height);
+
+            // Draw text label inside or near the box
+            ctx.fillStyle = annotation.color;
+            ctx.font = annotation.font;
+            ctx.fillText(annotation.text, annoCanvasRect.x + 5, annoCanvasRect.y + 20);
+
+            // Draw resize handles if this annotation is selected
+            if (selectedAnnotation === annotation) {
+                drawResizeHandles(annoCanvasRect);
+            }
+        });
+
+        // --- Live Preview Drawing (only when drawing a new annotation) ---
+        if (isAnnotating && annotationDrawStartCanvasPt && currentMouseCanvasPt) {
+            const x = Math.min(annotationDrawStartCanvasPt.x, currentMouseCanvasPt.x);
+            const y = Math.min(annotationDrawStartCanvasPt.y, currentMouseCanvasPt.y);
+            const width = Math.abs(currentMouseCanvasPt.x - annotationDrawStartCanvasPt.x);
+            const height = Math.abs(currentMouseCanvasPt.y - annotationDrawStartCanvasPt.y);
+
+            // --- DEBUGGING LOGS FOR LIVE PREVIEW ---
+            console.log(`Live Preview: x=${x.toFixed(2)}, y=${y.toFixed(2)}, width=${width.toFixed(2)}, height=${height.toFixed(2)}`);
+
+            ctx.strokeStyle = currentAnnotationColor;
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x, y, width, height);
+
+            ctx.fillStyle = currentAnnotationColor;
+            ctx.font = "bold 20px Arial";
+            ctx.fillText(currentAnnotationText, x + 5, y + 20);
+        }
+    }
+
+    /**
+     * Draws resize handles around a given canvas rectangle.
+     * @param {OpenSeadragon.Rect} rect - The canvas rectangle of the selected annotation.
+     */
+    function drawResizeHandles(rect) {
+        const halfHandle = HANDLE_SIZE / 2;
+
+        const handles = [
+            { x: rect.x, y: rect.y }, // Top-Left (NW)
+            { x: rect.x + rect.width / 2, y: rect.y }, // Top-Middle (N)
+            { x: rect.x + rect.width, y: rect.y }, // Top-Right (NE)
+            { x: rect.x + rect.width, y: rect.y + rect.height / 2 }, // Right-Middle (E)
+            { x: rect.x + rect.width, y: rect.y + rect.height }, // Bottom-Right (SE)
+            { x: rect.x + rect.width / 2, y: rect.y + rect.height }, // Bottom-Middle (S)
+            { x: rect.x, y: rect.y + rect.height }, // Bottom-Left (SW)
+            { x: rect.x, y: rect.y + rect.height / 2 }  // Left-Middle (W)
+        ];
+
+        handles.forEach(handle => {
+            ctx.fillStyle = HANDLE_COLOR;
+            ctx.strokeStyle = HANDLE_BORDER_COLOR;
+            ctx.lineWidth = 1;
+            ctx.fillRect(handle.x - halfHandle, handle.y - halfHandle, HANDLE_SIZE, HANDLE_SIZE);
+            ctx.strokeRect(handle.x - halfHandle, handle.y - halfHandle, HANDLE_SIZE, HANDLE_SIZE);
+        });
+    }
+
+    // --- OpenSeadragon Initialization ---
+    $(function() {
+        viewer = new OpenSeadragon({
+            id: "view",
+            tileSources: "{{ slide_url }}",
+            prefixUrl: "{{ url_for('static', filename='images/') }}",
+            showNavigator: true,
+            showRotationControl: true,
+            animationTime: 0.5,
+            blendTime: 0.1,
+            constrainDuringPan: true,
+            maxZoomPixelRatio: 2,
+            minZoomImageRatio: 1,
+            visibilityRatio: 1,
+            zoomPerScroll: 2,
+            timeout: 120000,
+        });
+
+        const mpp = parseFloat("{{ slide_mpp }}");
+        viewer.scalebar({
+            pixelsPerMeter: mpp ? (1e6 / mpp) : 0,
+            xOffset: 10,
+            yOffset: 10,
+            barThickness: 3,
+            color: '#555',
+            fontColor: '#333',
+            backgroundColor: 'rgba(255,255,255,0.5)',
+        });
+
+        viewer.addHandler('open', resizeCanvas);
+        viewer.addHandler('canvas-resize', resizeCanvas);
+        viewer.addHandler('viewport-change', drawAllItems);
+
+        resizeCanvas();
+    });
+
+    // --- Button Toggle Logic ---
+    rulerBtn.addEventListener("click", () => {
+        isMeasuring = !isMeasuring;
+        isAnnotating = false;
+        rulerStartCanvasPt = null;
+        annotationDrawStartCanvasPt = null;
+        selectedAnnotation = null; // Deselect any annotation when changing modes
+
+        rulerBtn.classList.toggle('active', isMeasuring);
+        annotateBtn.classList.remove('active');
+        annotationInputsDiv.style.display = 'none';
+
+        if (isMeasuring) {
+            canvas.style.display = "block";
+            canvas.style.pointerEvents = "auto";
+        } else {
+            canvas.style.display = "none";
+            canvas.style.pointerEvents = "none";
+        }
+        drawAllItems();
+    });
+
+    annotateBtn.addEventListener("click", () => {
+        isAnnotating = !isAnnotating;
+        isMeasuring = false;
+        rulerStartCanvasPt = null;
+        annotationDrawStartCanvasPt = null;
+        selectedAnnotation = null; // Deselect any annotation when changing modes
+
+        annotateBtn.classList.toggle('active', isAnnotating);
+        rulerBtn.classList.remove('active');
+        annotationInputsDiv.style.display = isAnnotating ? 'flex' : 'none';
+
+        if (isAnnotating) {
+            canvas.style.display = "block";
+            canvas.style.pointerEvents = "auto";
+        } else {
+            canvas.style.display = "none";
+            canvas.style.pointerEvents = "none";
+        }
+        drawAllItems();
+    });
+
+    // --- Canvas Mouse Events for Drawing / Selection ---
+    canvas.addEventListener("mousedown", (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const mouseCanvasX = e.clientX - rect.left;
+        const mouseCanvasY = e.clientY - rect.top;
+        const mouseCanvasPt = new OpenSeadragon.Point(mouseCanvasX, mouseCanvasY);
+
+        // If in ruler drawing mode
+        if (isMeasuring) {
+            if (!rulerStartCanvasPt) {
+                rulerStartCanvasPt = mouseCanvasPt;
+            } else {
+                const rulerEndCanvasPt = mouseCanvasPt;
+
+                const startViewportPt = viewer.viewport.pointFromPixel(rulerStartCanvasPt);
+                const endViewportPt = viewer.viewport.pointFromPixel(rulerEndCanvasPt);
+
+                const startImagePt = viewer.viewport.viewportToImageCoordinates(startViewportPt);
+                // FIX: Changed from imageToImageCoordinates to viewportToImageCoordinates
+                const endImagePt = viewer.viewport.viewportToImageCoordinates(endViewportPt); 
+
+                const dx = endImagePt.x - startImagePt.x;
+                const dy = endImagePt.y - startImagePt.y;
+                const distPixels = Math.sqrt(dx * dx + dy * dy);
+                const distMicrons = distPixels * mppX;
+
+                allRulers.push({
+                    startImagePt: startImagePt,
+                    endImagePt: endImagePt,
+                    color: "lime",
+                    width: 8,
+                    text: `${distMicrons.toFixed(2)} µm`,
+                    font: "bold 16px Arial"
+                });
+
+                rulerStartCanvasPt = null;
+                drawAllItems();
+            }
+        }
+        // If in annotation drawing mode
+        else if (isAnnotating) {
+            annotationDrawStartCanvasPt = mouseCanvasPt;
+            canvas.addEventListener("mousemove", onAnnotationMouseMove);
+            canvas.addEventListener("mouseup", onAnnotationMouseUp);
+        }
+        // If not in drawing mode, handle selection of existing annotations
+        else {
+            selectedAnnotation = hitTestAnnotation(mouseCanvasPt);
+            drawAllItems(); // Redraw to show selection (or deselection)
+            
+            // TODO: In the next phase, this is where we'd check if a handle was clicked,
+            // or if the body of the selected annotation was clicked for dragging.
+            // For now, just selection is active.
+        }
+    });
+
+    // --- Helper for Hit Testing Annotations ---
+    /**
+     * Checks if a mouse point is within any existing annotation's bounding box.
+     * @param {OpenSeadragon.Point} mouseCanvasPt - The mouse position in canvas coordinates.
+     * @returns {Object|null} The annotation object if hit, otherwise null.
+     */
+    function hitTestAnnotation(mouseCanvasPt) {
+        // Iterate in reverse order to select the topmost annotation if they overlap
+        for (let i = allAnnotations.length - 1; i >= 0; i--) {
+            const annotation = allAnnotations[i];
+            const annoViewportRect = viewer.viewport.imageToViewportRectangle(annotation.imageRect);
+            
+            // Re-use the fixed conversion logic here
+            const topLeftCanvasPt = viewer.viewport.viewportToWindowCoordinates(annoViewportRect.getTopLeft());
+            const bottomRightCanvasPt = viewer.viewport.viewportToWindowCoordinates(annoViewportRect.getBottomRight());
+
+            const annoCanvasRect = new OpenSeadragon.Rect(
+                topLeftCanvasPt.x,
+                topLeftCanvasPt.y,
+                bottomRightCanvasPt.x - topLeftCanvasPt.x,
+                bottomRightCanvasPt.y - topLeftCanvasPt.y
+            );
+
+            if (mouseCanvasPt.x >= annoCanvasRect.x &&
+                mouseCanvasPt.x <= annoCanvasRect.x + annoCanvasRect.width &&
+                mouseCanvasPt.y >= annoCanvasRect.y &&
+                mouseCanvasPt.y <= annoCanvasRect.y + annoCanvasRect.height) {
+                return annotation; // Return the hit annotation
+            }
+        }
+        return null; // No annotation hit
+    }
+
+    // --- Annotation Drawing Mouse Handlers (temporary during drag) ---
+    function onAnnotationMouseMove(e) {
+        if (!annotationDrawStartCanvasPt) return;
+
+        const rect = canvas.getBoundingClientRect();
+        const currentMouseCanvasX = e.clientX - rect.left;
+        const currentMouseCanvasY = e.clientY - rect.top;
+
+        drawAllItems(new OpenSeadragon.Point(currentMouseCanvasX, currentMouseCanvasY));
+    }
+
+    function onAnnotationMouseUp(e) {
+        if (!annotationDrawStartCanvasPt) return;
+
+        const rect = canvas.getBoundingClientRect();
+        const endMouseCanvasX = e.clientX - rect.left;
+        const endMouseCanvasY = e.clientY - rect.top;
+        const endMouseCanvasPt = new OpenSeadragon.Point(endMouseCanvasX, endMouseCanvasY);
+
+        // Convert the canvas pixel coordinates of the bounding box to image coordinates
+        // Ensure width/height are positive for Rect constructor
+        const x1 = annotationDrawStartCanvasPt.x;
+        const y1 = annotationDrawStartCanvasPt.y;
+        const x2 = endMouseCanvasPt.x;
+        const y2 = endMouseCanvasPt.y;
+
+        const topLeftCanvasPt = new OpenSeadragon.Point(Math.min(x1, x2), Math.min(y1, y2));
+        const bottomRightCanvasPt = new OpenSeadragon.Point(Math.max(x1, x2), Math.max(y1, y2));
+
+        const topLeftViewportPt = viewer.viewport.pointFromPixel(topLeftCanvasPt);
+        const bottomRightViewportPt = viewer.viewport.pointFromPixel(bottomRightCanvasPt);
+
+        const topLeftImagePt = viewer.viewport.viewportToImageCoordinates(topLeftViewportPt);
+        const bottomRightImagePt = viewer.viewport.viewportToImageCoordinates(bottomRightViewportPt);
+
+        const imageRect = new OpenSeadragon.Rect(
+            topLeftImagePt.x,
+            topLeftImagePt.y,
+            bottomRightImagePt.x - topLeftImagePt.x,
+            bottomRightImagePt.y - topLeftImagePt.y
+        );
+
+        // --- DEBUGGING LOGS FOR SAVED ANNOTATION ---
+        console.log(`Saved Annotation ImageRect: x=${imageRect.x.toFixed(2)}, y=${imageRect.y.toFixed(2)}, width=${imageRect.width.toFixed(2)}, height=${imageRect.height.toFixed(2)}`);
+
+
+        allAnnotations.push({
+            imageRect: imageRect,
+            text: currentAnnotationText,
+            color: currentAnnotationColor,
+            font: "bold 20px Arial"
+        });
+
+        // Clean up: remove temporary listeners and reset drawing state
+        canvas.removeEventListener("mousemove", onAnnotationMouseMove);
+        canvas.removeEventListener("mouseup", onAnnotationMouseUp);
+        annotationDrawStartCanvasPt = null;
+
+        drawAllItems();
+    }
+
+    window.addEventListener("resize", resizeCanvas);
+  </script>
+</body>
+</html>

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>DICOM Preview - {{ filename }}</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            padding: 2em;
+        }
+        img {
+            max-width: 512px;
+            border: 1px solid #ccc;
+            margin-bottom: 1em;
+        }
+        ul {
+            list-style: none;
+            padding: 0;
+        }
+        ul li {
+            margin: 0.3em 0;
+        }
+        footer {
+            margin-top: 2em;
+            font-size: 0.9em;
+            color: #777;
+        }
+    </style>
+</head>
+<body>
+    <h1>DICOM Image Preview</h1>
+    <p><strong>File:</strong> {{ filename }}</p>
+    <img src="data:image/jpeg;base64,{{ preview_img }}" alt="Preview Image">
+
+    <h2>Metadata</h2>
+    <ul>
+        {% for key, value in metadata.items() %}
+        <li><strong>{{ key }}:</strong> {{ value }}</li>
+        {% endfor %}
+    </ul>
+
+    <p><a href="{{ url_for('index') }}">← Back to slide list</a></p>
+
+    <footer>
+        <p>MIMD LAB, IIT Delhi, 2024</p>
+    </footer>
+</body>
+</html>
+

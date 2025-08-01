@@ -1,0 +1,147 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>{{ slide_filename }}</title>
+
+<button id="rulerBtn">Measure</button>
+<canvas id="measureCanvas" style="position:absolute; top:0; left:0; pointer-events:none;"></canvas>
+
+
+
+
+<style type="text/css">
+html {
+    overflow: hidden;
+}
+body {
+    margin: 0;
+    padding: 0;
+}
+div#view {
+    position: absolute;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    background-color: black;
+    color: white;
+}
+</style>
+
+<div id="view"></div>
+
+<script type="text/javascript" src="{{ url_for('static', filename='jquery.js') }}"></script>
+<script type="text/javascript" src="{{ url_for('static', filename='openseadragon.js') }}"></script>
+<script type="text/javascript" src="{{ url_for('static', filename='openseadragon-scalebar.js') }}"></script>
+<script type="text/javascript">
+$(function() {
+    var viewer = new OpenSeadragon({
+        id: "view",
+        tileSources: "{{ slide_url }}",
+        prefixUrl: "{{ url_for('static', filename='images/') }}",
+        showNavigator: true,
+        showRotationControl: true,
+        animationTime: 0.5,
+        blendTime: 0.1,
+        constrainDuringPan: true,
+        maxZoomPixelRatio: 2,
+        minZoomImageRatio: 1,
+        visibilityRatio: 1,
+        zoomPerScroll: 2,
+        timeout: 120000,
+    });
+
+    var mpp = parseFloat("{{ slide_mpp }}");
+    viewer.scalebar({
+        pixelsPerMeter: mpp ? (1e6 / mpp) : 0,
+        xOffset: 10,
+        yOffset: 10,
+        barThickness: 3,
+        color: '#555555',
+        fontColor: '#333333',
+        backgroundColor: 'rgba(255, 255, 255, 0.5)',
+    });
+});
+</script>
+
+
+
+
+<script>
+let isMeasuring = false;
+let startPt = null;
+let mppX = 0.25;  // default
+const canvas = document.getElementById("measureCanvas");
+const ctx = canvas.getContext("2d");
+
+// Fetch actual mpp value
+fetch(`/slide/{{ slide_filename }}/mpp`)
+  .then(res => res.json())
+  .then(data => {
+    mppX = data.mpp_x;
+  });
+
+const viewer = OpenSeadragon({
+    id: "openseadragon",
+    tileSources: "/dzi/{{ slide_filename }}.dzi",
+    showNavigator: true
+});
+
+// Resize canvas to viewer
+function resizeCanvas() {
+    canvas.width = viewer.container.clientWidth;
+    canvas.height = viewer.container.clientHeight;
+}
+resizeCanvas();
+window.addEventListener("resize", resizeCanvas);
+
+// Enable measurement mode
+document.getElementById("rulerBtn").addEventListener("click", () => {
+    isMeasuring = !isMeasuring;
+    startPt = null;
+    canvas.style.pointerEvents = isMeasuring ? "auto" : "none";
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+});
+
+canvas.addEventListener("mousedown", (e) => {
+    if (!isMeasuring) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    if (!startPt) {
+        startPt = { x, y };
+    } else {
+        const endPt = { x, y };
+
+        // Convert canvas to viewport coords
+        const pt1Viewport = viewer.viewport.pointFromPixel(startPt);
+        const pt2Viewport = viewer.viewport.pointFromPixel(endPt);
+
+        // Convert to image coords
+        const pt1Image = viewer.viewport.viewportToImageCoordinates(pt1Viewport);
+        const pt2Image = viewer.viewport.viewportToImageCoordinates(pt2Viewport);
+
+        const dx = pt2Image.x - pt1Image.x;
+        const dy = pt2Image.y - pt1Image.y;
+        const distPixels = Math.sqrt(dx * dx + dy * dy);
+        const distMicrons = distPixels * mppX;
+
+        // Draw line
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.beginPath();
+        ctx.moveTo(startPt.x, startPt.y);
+        ctx.lineTo(endPt.x, endPt.y);
+        ctx.strokeStyle = "lime";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Draw label
+        ctx.fillStyle = "lime";
+        ctx.font = "16px Arial";
+        ctx.fillText(`${distMicrons.toFixed(2)} µm`, endPt.x + 10, endPt.y - 10);
+
+        startPt = null; // reset for next measurement
+    }
+});
+</script>
+

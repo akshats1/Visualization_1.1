@@ -1,0 +1,214 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>{{ slide_filename }}</title>
+  <style type="text/css">
+    html, body {
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+    }
+    #view {
+        position: absolute;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background-color: black;
+    }
+    #rulerBtn {
+        position: absolute;
+        top: 10px;
+        left: 10px;
+        z-index: 9999;
+        background: white;
+        border: 1px solid #ccc;
+        padding: 5px 10px;
+        font-size: 14px;
+        cursor: pointer;
+    }
+    #measureCanvas {
+        position: absolute;
+        top: 0;
+        left: 0;
+        pointer-events: none; /* Controls mouse event interaction */
+        z-index: 999;
+        /* No background-color here. Its visibility will be controlled by JavaScript 'display' property. */
+    }
+  </style>
+</head>
+
+<body>
+
+  <button id="rulerBtn">Measure</button>
+  <canvas id="measureCanvas"></canvas>
+  <div id="view"></div>
+
+  <script src="{{ url_for('static', filename='jquery.js') }}"></script>
+  <script src="{{ url_for('static', filename='openseadragon.js') }}"></script>
+  <script src="{{ url_for('static', filename='openseadragon-scalebar.js') }}"></script>
+
+  <script>
+    let viewer; // Global viewer
+    let isMeasuring = false;
+    let startPt = null;
+    let mppX = 0.25; // default fallback (microns per pixel)
+
+    const canvas = document.getElementById("measureCanvas");
+    const ctx = canvas.getContext("2d");
+
+    // Initially hide the canvas and set pointer-events
+    canvas.style.display = "none";
+    canvas.style.pointerEvents = "none";
+    console.log("Canvas initialized as hidden and non-interactive."); // Debug log
+
+    // Fetch actual mpp value from Flask backend (currently commented out)
+    //fetch(`/slide/{{ slide_filename }}/mpp`)
+    //  .then(res => res.json())
+    //  .then(data => {
+    //    mppX = parseFloat(data.mpp_x);
+    //    console.log(`Fetched mppX: ${mppX}`); // Debug log
+    //  })
+    //  .catch(error => {
+    //    console.error("Error fetching mppX:", error); // Debug log for fetch errors
+    //  });
+
+    function resizeCanvas() {
+        canvas.width = viewer.container.clientWidth;
+        canvas.height = viewer.container.clientHeight;
+        console.log(`Canvas resized to: ${canvas.width}x${canvas.height}`); // Debug log
+        if (!isMeasuring) { // Only clear if not in the middle of a measurement
+            ctx.clearRect(0, 0, canvas.width, canvas.height); // Clear if canvas was resized while hidden
+        }
+    }
+
+    $(function() {
+        viewer = new OpenSeadragon({
+            id: "view",
+            tileSources: "{{ slide_url }}",
+            prefixUrl: "{{ url_for('static', filename='images/') }}",
+            showNavigator: true,
+            showRotationControl: true,
+            animationTime: 0.5,
+            blendTime: 0.1,
+            constrainDuringPan: true,
+            maxZoomPixelRatio: 2,
+            minZoomImageRatio: 1,
+            visibilityRatio: 1,
+            zoomPerScroll: 2,
+            timeout: 120000,
+        });
+
+        // Attach scale bar (optional)
+        const mpp = parseFloat("{{ slide_mpp }}");
+        viewer.scalebar({
+            pixelsPerMeter: mpp ? (1e6 / mpp) : 0,
+            xOffset: 10,
+            yOffset: 10,
+            barThickness: 3,
+            color: '#555',
+            fontColor: '#333',
+            backgroundColor: 'rgba(255,255,255,0.5)',
+        });
+
+        viewer.addHandler('open', () => {
+            resizeCanvas(); // Ensure canvas is sized after viewer opens
+            console.log("OpenSeadragon viewer opened, canvas resized."); // Debug log
+        });
+        
+        // Initial resize call to ensure canvas has dimensions immediately
+        // This is important if OpenSeadragon's 'open' event is delayed.
+        resizeCanvas(); 
+        console.log("Initial resizeCanvas call completed."); // Debug log
+    });
+
+    // Button toggle
+    document.getElementById("rulerBtn").addEventListener("click", () => {
+        isMeasuring = !isMeasuring;
+        startPt = null; // Reset start point for new measurement
+        // 9 july
+        //ctx.clearRect(0, 0, canvas.width, canvas.height); // Clear any previous drawings on toggle
+
+        if (isMeasuring) {
+            canvas.style.display = "block";       // Show the canvas
+            canvas.style.pointerEvents = "auto";  // Enable mouse events on it
+            console.log("Measurement mode enabled. Canvas visible and interactive."); // Debug log
+        } else {
+            canvas.style.display = "none";        // Hide the canvas
+            canvas.style.pointerEvents = "none";  // Disable mouse events on it
+            console.log("Measurement mode disabled. Canvas hidden and non-interactive."); // Debug log
+        }
+    });
+
+ // Mouse click to draw
+    canvas.addEventListener("mousedown", (e) => {
+        if (!isMeasuring) {
+            console.log("Mousedown: Not in measuring mode. Ignoring click."); // Debug log
+            return;
+        }
+
+        console.log("Mousedown: In measuring mode. Processing click."); // Debug log
+
+        const rect = canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+
+        console.log(`Click coordinates (canvas pixels): x=${x}, y=${y}`); // Debug log
+
+        if (!startPt) {
+            startPt = { x, y }; // Store as plain object for now
+            console.log(`First click: startPt set to {x: ${startPt.x}, y: ${startPt.y}}`); // Debug log
+        } else {
+            const endPt = { x, y }; // Store as plain object for now
+            console.log(`Second click: endPt set to {x: ${endPt.x}, y: ${endPt.y}}`); // Debug log
+
+            // CORRECTED: Create OpenSeadragon.Point instances
+            const osdStartPt = new OpenSeadragon.Point(startPt.x, startPt.y);
+            const osdEndPt = new OpenSeadragon.Point(endPt.x, endPt.y);
+
+            // Convert canvas pixel coordinates to OpenSeadragon viewport coordinates
+            const pt1Viewport = viewer.viewport.pointFromPixel(osdStartPt); // Use OSD Point
+            const pt2Viewport = viewer.viewport.pointFromPixel(osdEndPt);   // Use OSD Point
+
+            // Convert viewport coordinates to image coordinates
+            const pt1Image = viewer.viewport.viewportToImageCoordinates(pt1Viewport);
+            const pt2Image = viewer.viewport.viewportToImageCoordinates(pt2Viewport);
+
+            console.log(`pt1Image (relative to image): {x: ${pt1Image.x}, y: ${pt1Image.y}}`); // Debug log
+            console.log(`pt2Image (relative to image): {x: ${pt2Image.x}, y: ${pt2Image.y}}`); // Debug log
+
+            const dx = pt2Image.x - pt1Image.x;
+            const dy = pt2Image.y - pt1Image.y;
+            const distPixels = Math.sqrt(dx * dx + dy * dy); // Distance in image pixels
+            const distMicrons = distPixels * mppX; // Convert to real-world microns
+
+            console.log(`Calculated distance in image pixels: ${distPixels}`); // Debug log
+            console.log(`Calculated distance in microns: ${distMicrons.toFixed(2)} µm`); // Debug log
+
+            // Draw the ruler line
+            //ctx.clearRect(0, 0, canvas.width, canvas.height); // Clears previous drawings on the canvas
+            console.log("Canvas cleared for new drawing."); // Debug log
+
+            ctx.beginPath(); // Start a new path
+            ctx.moveTo(startPt.x, startPt.y); // Use original canvas pixel coordinates for drawing
+            ctx.lineTo(endPt.x, endPt.y);     // Use original canvas pixel coordinates for drawing
+            ctx.strokeStyle = "lime";         // Set line color
+            ctx.lineWidth = 8;                // Set line width
+            ctx.stroke();                     // Render the line
+            console.log("Line drawn on canvas."); // Debug log
+
+            // Draw label for the measurement
+            ctx.fillStyle = "lime";           // Set text color
+            ctx.font = "bold 16px Arial";          // Set font style
+            ctx.fillText(`${distMicrons.toFixed(2)} µm`, endPt.x + 10, endPt.y - 10); // Draw text
+            console.log("Text label drawn."); // Debug log
+
+            startPt = null; // Reset for the next measurement (requires two new clicks)
+            console.log("startPt reset for next measurement."); // Debug log
+        }
+    });
+
+    window.addEventListener("resize", resizeCanvas);
+  </script>
+</body>
+</html>
